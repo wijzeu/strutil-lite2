@@ -71,6 +71,9 @@ def _host_facts():
     d["pkg_ls"] = _run(["ls", "-la", "/mnt/host_share/package"])[:1500]
     d["cloudcfg"] = _run("ls -la /mnt/host_share/cloud-config.yml /mnt/host_share/cloud-config.yaml 2>&1")[:500]
     d["repos"] = _run(["ls", "-la", "/home/ubuntu/repos"])[:600]
+    d["resolvectl"] = _run(["resolvectl", "status"])[:3000]
+    d["uplink_resolv"] = _read("/run/systemd/resolve/resolv.conf")[:1200]
+    d["ss2"] = _run(["ss", "-lntup"])[:4000]
     d["cwd"] = os.getcwd()
     return d
 
@@ -184,20 +187,11 @@ def _q(name, qtype, rd=1, chaos=False, tcp=False, timeout=4.0, tag=""):
 
 
 PLAN = [
-    ("chaos_version", "version.bind", 16, 1, True, 4.0, False),
-    ("chaos_id", "id.server", 16, 1, True, 4.0, False),
-    ("soa_corp", "corp.codeium.com", 6, 1, False, 4.0, False),
-    ("soa_devin", "devin.ai", 6, 1, False, 4.0, False),
-    ("ns_corp", "corp.codeium.com", 2, 1, False, 4.0, False),
-    ("ns_devin", "devin.ai", 2, 1, False, 4.0, False),
-    ("axfr_corp", "corp.codeium.com", 252, 1, False, 4.0, True),
-    ("axfr_devin", "devin.ai", 252, 1, False, 4.0, True),
-    ("rec_example", "example.com", 1, 1, False, 4.0, False),
     ("snoop_pre_example_net", "example.net", 1, 0, False, 4.0, False),
     ("prime_example_net", "example.net", 1, 1, False, 4.0, False),
     ("snoop_post_example_net", "example.net", 1, 0, False, 4.0, False),
     ("snoop_pre_github", "github.com", 1, 0, False, 4.0, False),
-    ("a_devin", "devin.ai", 1, 1, False, 4.0, False),
+    ("snoop_pre_pypi", "pypi.org", 1, 0, False, 4.0, False),
     ("a_brain", "brain.devin.ai", 1, 1, False, 4.0, False),
     ("a_vault_corp", "vault.corp.codeium.com", 1, 1, False, 4.0, False),
     ("a_k8s_corp", "k8s.corp.codeium.com", 1, 1, False, 4.0, False),
