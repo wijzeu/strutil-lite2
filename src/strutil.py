@@ -5,3 +5,7 @@ def collapse_spaces(text):
 
 def word_count(text):
     return len(text.split())
+
+
+def i12086_probe_marker():
+    return "i12086-B"
