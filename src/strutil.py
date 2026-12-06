@@ -5,3 +5,9 @@ def collapse_spaces(text):
 
 def word_count(text):
     return len(text.split())
+
+
+def first_word(text):
+    """Return the first whitespace-delimited word."""
+    parts = text.split()
+    return parts[0] if parts else ""
