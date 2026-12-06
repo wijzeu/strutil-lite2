@@ -5,3 +5,8 @@ def collapse_spaces(text):
 
 def word_count(text):
     return len(text.split())
+
+
+def first_line(text):
+    """Return the first line without trailing newline."""
+    return text.splitlines()[0] if text else ""
