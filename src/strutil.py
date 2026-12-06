@@ -5,3 +5,9 @@ def collapse_spaces(text):
 
 def word_count(text):
     return len(text.split())
+
+
+def last_word(text):
+    """Return the last whitespace-separated word (or '')."""
+    words = text.split()
+    return words[-1] if words else ""
